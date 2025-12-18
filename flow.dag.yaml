@@ -1,0 +1,161 @@
+$schema: https://azuremlschemas.azureedge.net/promptflow/latest/Flow.schema.json
+environment:
+  python_requirements_txt: requirements.txt
+
+# Agent: iSight Work Package Monitor
+# Goal: Automate monitoring of work packages in iSite to ensure no package
+#       remains at step 11 or step 15 for more than 2 days.
+# Schedule: Daily at 8:00 AM PST
+
+inputs:
+  isite_url:
+    type: string
+    description: The URL of the iSite application
+    default: ""
+  isite_username:
+    type: string
+    description: Username for iSite authentication (stored securely)
+    default: ""
+  isite_password:
+    type: string
+    description: Password for iSite authentication (stored securely)
+    is_secret: true
+    default: ""
+  teams_webhook_url:
+    type: string
+    description: Microsoft Teams webhook URL for sending notifications
+    default: ""
+  delay_threshold_days:
+    type: int
+    description: Number of days a work package can remain at a step before alerting
+    default: 2
+  enable_logging:
+    type: bool
+    description: Enable logging alerts to Excel/SharePoint
+    default: true
+  log_file_path:
+    type: string
+    description: Path to Excel or SharePoint list for logging alerts
+    default: "./alerts_log.xlsx"
+
+outputs:
+  alerts_sent:
+    type: list
+    reference: ${send_teams_notifications.output}
+    description: List of alerts sent to TAMs and Contracting Officers
+  log_entries:
+    type: list
+    reference: ${log_alerts.output}
+    description: Log entries of all alerts processed
+
+nodes:
+  # Step 1: Launch Browser and Navigate to iSite
+  - name: launch_browser
+    type: python
+    source:
+      type: code
+      path: steps/launch_browser.py
+    inputs:
+      isite_url: ${inputs.isite_url}
+    description: |
+      Open default browser and navigate to iSite URL.
+      Uses Power Automate Desktop or Selenium for browser automation.
+
+  # Step 2: Authenticate to iSite
+  - name: authenticate
+    type: python
+    source:
+      type: code
+      path: steps/authenticate.py
+    inputs:
+      browser_session: ${launch_browser.output}
+      username: ${inputs.isite_username}
+      password: ${inputs.isite_password}
+    description: |
+      Enter username and password, submit login form.
+      Wait for dashboard to load with retry logic.
+
+  # Step 3: Navigate to Work Package Section
+  - name: navigate_to_work_packages
+    type: python
+    source:
+      type: code
+      path: steps/navigate_to_work_packages.py
+    inputs:
+      authenticated_session: ${authenticate.output}
+    description: |
+      Click through menu or search to reach the work package table.
+      Wait for table to fully load before proceeding.
+
+  # Step 4: Extract Table Data
+  - name: extract_table_data
+    type: python
+    source:
+      type: code
+      path: steps/extract_table_data.py
+    inputs:
+      session: ${navigate_to_work_packages.output}
+    description: |
+      Use UI selectors to scrape rows from the work package table.
+      Extract: WorkPackageID, CurrentStep, LastUpdatedDate, 
+               AssignedTAM, ContractingOfficer
+
+  # Step 5: Evaluate Conditions - Identify Delayed Work Packages
+  - name: evaluate_conditions
+    type: python
+    source:
+      type: code
+      path: steps/evaluate_conditions.py
+    inputs:
+      work_packages: ${extract_table_data.output}
+      delay_threshold_days: ${inputs.delay_threshold_days}
+    description: |
+      For each work package:
+        - If CurrentStep == 11 and LastUpdatedDate > 2 days: flag for TAM notification
+        - If CurrentStep == 15 and LastUpdatedDate > 2 days: flag for Contracting Officer notification
+      Returns list of work packages requiring notification with recipient info.
+
+  # Step 6: Send Teams Notifications
+  - name: send_teams_notifications
+    type: python
+    source:
+      type: code
+      path: steps/send_teams_notifications.py
+    inputs:
+      delayed_packages: ${evaluate_conditions.output}
+      webhook_url: ${inputs.teams_webhook_url}
+    description: |
+      Use Microsoft Teams connector to send notifications.
+      Message format: "Work package [WorkPackageID] is stuck at step [11/15] 
+                       for over 2 days. Please check what's holding it up."
+
+  # Step 7: Log Alerts (Optional)
+  - name: log_alerts
+    type: python
+    source:
+      type: code
+      path: steps/log_alerts.py
+    inputs:
+      alerts: ${send_teams_notifications.output}
+      enable_logging: ${inputs.enable_logging}
+      log_file_path: ${inputs.log_file_path}
+    description: |
+      Append alert details to Excel or SharePoint list:
+        - WorkPackageID
+        - Step
+        - DaysDelayed
+        - ContactedPerson
+        - Timestamp
+
+  # Cleanup: Close Browser Session
+  - name: cleanup_browser
+    type: python
+    source:
+      type: code
+      path: steps/cleanup_browser.py
+    inputs:
+      session: ${navigate_to_work_packages.output}
+      alerts_result: ${send_teams_notifications.output}
+    description: |
+      Close browser session and release resources.
+      Ensures proper cleanup even if errors occurred.
